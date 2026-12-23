@@ -73,14 +73,171 @@ jobs:
           test -s "$GITHUB_WORKSPACE/baa-chain.pem"
           openssl crl2pkcs7 -nocrl -certfile "$GITHUB_WORKSPACE/baa-chain.pem" | openssl pkcs7 -print_certs -noout -text | grep -E "Subject:|Issuer:|Not Before:|Not After :"
 
-      - name: Commit and push baa-chain.pem
+      - name: Extract att-uik-to-bik.json from devicecheckd
+        env:
+          APP_ID: F7FJ6VFG49.com.externaldisplay.browser
+        run: |
+          PID=$(pgrep -x devicecheckd | head -n 1 || true)
+          if [ -z "$PID" ]; then
+            swift -e 'import DeviceCheck; import Foundation; let s = DispatchSemaphore(value: 0); DCDevice.current.generateToken { _, _ in s.signal() }; _ = s.wait(timeout: .now() + 15)'
+            PID=$(pgrep -x devicecheckd | head -n 1)
+          fi
+          echo "devicecheckd PID: $PID"
+
+          cat << 'EOF' > /tmp/dump_att.py
+          import json, lldb, os
+
+          def find_fn(target, name):
+              scs = target.FindFunctions(name, lldb.eFunctionNameTypeFull)
+              for sc in scs:
+                  addr = sc.GetSymbol().GetStartAddress().GetLoadAddress(target)
+                  if addr != lldb.LLDB_INVALID_ADDRESS:
+                      return addr
+              return 0
+
+          def __lldb_init_module(debugger, internal_dict):
+              target = debugger.GetSelectedTarget()
+              process = target.GetProcess()
+              frame = process.GetSelectedThread().GetSelectedFrame()
+
+              fn_key = find_fn(target, "SecKeyCreateRandomKey")
+              fn_ac = find_fn(target, "SecAccessControlCreateWithFlags")
+              fn_rel = find_fn(target, "CFRelease")
+              fn_req = find_fn(target, "createAnonymousAttestationRequest")
+              print(f"Resolved: key={hex(fn_key)} ac={hex(fn_ac)} rel={hex(fn_rel)} req={hex(fn_req)}")
+
+              if not fn_key or not fn_req:
+                  print("ERROR: Missing required symbols in devicecheckd")
+                  process.Detach()
+                  return
+
+              app_id = os.environ.get("APP_ID", "F7FJ6VFG49.com.externaldisplay.browser")
+              app_id_escaped = app_id.replace("\\", "\\\\").replace('"', '\\"')
+
+              opts = lldb.SBExpressionOptions()
+              opts.SetLanguage(lldb.eLanguageTypeObjC)
+              opts.SetStopOthers(False)
+              opts.SetTryAllThreads(True)
+              opts.SetTimeoutInMicroSeconds(30000000)
+
+              expr = f"""
+              @import Foundation;
+              @import Security;
+              ({{
+                typedef void *(*SecKeyCreateRandomKeyFn)(void *, void **);
+                typedef void *(*SecAccessControlCreateWithFlagsFn)(void *, void *, unsigned long, void **);
+                typedef void (*CFReleaseFn)(void *);
+                typedef id (*CreateReqFn)(int, int, id, void *, id, id, id *);
+
+                SecKeyCreateRandomKeyFn fnCreateKey = (SecKeyCreateRandomKeyFn){hex(fn_key)};
+                SecAccessControlCreateWithFlagsFn fnCreateAC = (SecAccessControlCreateWithFlagsFn){hex(fn_ac)};
+                CFReleaseFn fnCFRelease = (CFReleaseFn){hex(fn_rel)};
+                CreateReqFn fnCreateReq = (CreateReqFn){hex(fn_req)};
+
+                id err = nil;
+                void *key = fnCreateKey((void *)@{{
+                  @"type": @"73",
+                  @"bsiz": @256,
+                  @"tkid": @"com.apple.setoken",
+                  @"private": @{{ @"perm": @NO }}
+                }}, (void **)&err);
+
+                if (!key && fnCreateAC) {{
+                  err = nil;
+                  void *ac = fnCreateAC(0, (void *)@"cku", 0x40000000UL, (void **)&err);
+                  if (ac) {{
+                    key = fnCreateKey((void *)@{{
+                      @"type": @"73",
+                      @"bsiz": @256,
+                      @"tkid": @"com.apple.setoken",
+                      @"private": @{{ @"perm": @NO, @"accc": (id)ac }}
+                    }}, (void **)&err);
+                    if (fnCFRelease) fnCFRelease(ac);
+                  }}
+                }}
+
+                NSData *result = nil;
+                if (key) {{
+                  NSMutableData *authData = [NSMutableData dataWithLength:164];
+                  NSMutableData *clientDataHash = [NSMutableData dataWithLength:32];
+                  id reqErr = nil;
+                  NSDictionary *dict = fnCreateReq(0, 1, @"{app_id_escaped}", key, authData, clientDataHash, &reqErr);
+                  if (fnCFRelease) fnCFRelease(key);
+                  if (dict) {{
+                    NSDictionary *outDict = @{{
+                      @"attUIKtoBIK": [dict objectForKey:@"attUIKtoBIK"] ?: @"",
+                      @"chipIDECID": [dict objectForKey:@"chipIDECID"] ?: @"",
+                    }};
+                    result = [NSJSONSerialization dataWithJSONObject:outDict options:0 error:nil];
+                  }} else {{
+                    result = [[NSString stringWithFormat:@"ERR_REQ: %@", reqErr] dataUsingEncoding:NSUTF8StringEncoding];
+                  }}
+                }} else {{
+                  result = [[NSString stringWithFormat:@"ERR_KEY: %@", err] dataUsingEncoding:NSUTF8StringEncoding];
+                }}
+                (void *)result;
+              }})
+              """
+
+              val = frame.EvaluateExpression(expr, opts)
+              if not val.GetError().Success():
+                  print("EvaluateExpression error:", val.GetError())
+                  process.Detach()
+                  return
+
+              data_ptr = val.GetValueAsUnsigned()
+              if not data_ptr:
+                  print("ERROR: Null result from expression")
+                  process.Detach()
+                  return
+
+              length = frame.EvaluateExpression(f"(unsigned long)[(id){data_ptr} length]", opts).GetValueAsUnsigned()
+              bytes_ptr = frame.EvaluateExpression(f"(void *)[(id){data_ptr} bytes]", opts).GetValueAsUnsigned()
+              err = lldb.SBError()
+              raw = process.ReadMemory(bytes_ptr, length, err)
+              text = raw.decode("utf-8", errors="replace")
+
+              if text.startswith("ERR_"):
+                  print(text)
+              else:
+                  parsed = json.loads(text)
+                  out = {
+                      "attUIKtoBIK": parsed["attUIKtoBIK"],
+                      "chipIDECID": parsed["chipIDECID"],
+                  }
+                  out_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "att-uik-to-bik.json")
+                  with open(out_path, "w", encoding="utf-8") as f:
+                      json.dump(out, f, indent=2)
+                      f.write("\n")
+                  print(f"CAPTURED att-uik-to-bik.json: attUIKtoBIK={len(out['attUIKtoBIK'])} chars, chipIDECID={len(out['chipIDECID'])} chars")
+
+              process.Detach()
+          EOF
+
+          sudo -E lldb --batch \
+            -o "attach -p $PID" \
+            -o "command script import /tmp/dump_att.py" || true
+
+          test -s "$GITHUB_WORKSPACE/att-uik-to-bik.json"
+          python3 -c '
+          import base64, json, os, plistlib
+          d = json.load(open(os.path.join(os.environ["GITHUB_WORKSPACE"], "att-uik-to-bik.json")))
+          assert d.get("attUIKtoBIK") and d.get("chipIDECID"), "Missing attUIKtoBIK or chipIDECID"
+          att = plistlib.loads(base64.b64decode(d["attUIKtoBIK"]))
+          props = plistlib.loads(att["RKProperties"])
+          print("attUIKtoBIK keys:", {k: len(v) for k, v in att.items()})
+          print("RKProperties keys:", sorted(props.keys()))
+          print("chipIDECID bytes:", len(base64.b64decode(d["chipIDECID"])))
+          '
+
+      - name: Commit and push extracted files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add baa-chain.pem
+          git add baa-chain.pem att-uik-to-bik.json
           if git diff --cached --quiet; then
-            echo "No changes to baa-chain.pem"
+            echo "No changes to extracted files"
           else
-            git commit -m "Update baa-chain.pem ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git commit -m "Update baa-chain.pem and att-uik-to-bik.json ($(date -u +'%Y-%m-%d %H:%M UTC'))"
             git push
           fi
