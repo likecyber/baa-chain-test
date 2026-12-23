@@ -1,0 +1,24 @@
+name: Test BAA / SCRT on macOS Runner
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  probe:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Environment & SIP check
+        run: |
+          sw_vers
+          uname -a
+          csrutil status || true
+          ls -la /Library/ucrt/ 2>&1 || true
+          ls -la /System/Library/PrivateFrameworks/MobileActivation.framework/Support/Certificates/ 2>&1 || true
+
+      - name: Run DeviceCheck & DeviceIdentity probe
+        run: |
+          swift probe.swift
