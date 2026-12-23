@@ -25,7 +25,7 @@ jobs:
 
       - name: Extract baa-chain.pem from devicecheckd
         run: |
-          TRIGGER='import DeviceCheck, Foundation; let s = DispatchSemaphore(value: 0); DCDevice.current.generateToken { _, _ in s.signal() }; _ = s.wait(timeout: .now() + 15)'
+          TRIGGER='import DeviceCheck; import Foundation; let s = DispatchSemaphore(value: 0); DCDevice.current.generateToken { _, _ in s.signal() }; _ = s.wait(timeout: .now() + 15)'
 
           # Start devicecheckd
           swift -e "$TRIGGER"
