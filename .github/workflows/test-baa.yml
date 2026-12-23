@@ -16,9 +16,62 @@ jobs:
           sw_vers
           uname -a
           csrutil status || true
-          ls -la /Library/ucrt/ 2>&1 || true
-          ls -la /System/Library/PrivateFrameworks/MobileActivation.framework/Support/Certificates/ 2>&1 || true
 
-      - name: Run DeviceCheck & DeviceIdentity probe
+      - name: Run DeviceCheck probe (starts devicecheckd)
         run: |
           swift probe.swift
+
+      - name: Extract raw baa-chain.pem from devicecheckd via lldb
+        run: |
+          PID=$(pgrep -x devicecheckd | head -n 1)
+          echo "devicecheckd PID: $PID"
+
+          cat << 'EOF' > /tmp/dump_baa.py
+          import lldb, subprocess, threading, time
+
+          def on_hit(frame, bp_loc, internal_dict):
+              # ObjC args on arm64: x0=self, x1=_cmd, x2=NSData *data, x3=NSDate *date
+              data_ptr = frame.FindRegister("x2").GetValueAsUnsigned()
+              opts = lldb.SBExpressionOptions()
+              opts.SetLanguage(lldb.eLanguageTypeObjC)
+              length = frame.EvaluateExpression(f"(unsigned long)[(id){data_ptr} length]", opts).GetValueAsUnsigned()
+              bytes_ptr = frame.EvaluateExpression(f"(void *)[(id){data_ptr} bytes]", opts).GetValueAsUnsigned()
+              err = lldb.SBError()
+              raw = frame.GetThread().GetProcess().ReadMemory(bytes_ptr, length, err)
+              with open("/tmp/baa-chain.pem", "wb") as f:
+                  f.write(raw)
+              print(f"CAPTURED baa-chain.pem: {len(raw)} bytes")
+              frame.GetThread().GetProcess().Detach()
+              return True
+
+          def __lldb_init_module(debugger, internal_dict):
+              target = debugger.GetSelectedTarget()
+              for sel in [
+                  "-[DCCertificateGenerator _encryptData:serverSyncedDate:error:]",
+                  "-[DCCertificateGenerator encryptData:serverSyncedDate:error:]",
+              ]:
+                  bp = target.BreakpointCreateByName(sel)
+                  bp.SetScriptCallbackFunction("dump_baa.on_hit")
+                  print(f"Breakpoint on {sel}: {bp.GetNumLocations()} locations")
+          EOF
+
+          # Trigger swift probe.swift 3s after lldb attaches
+          (sleep 3 && swift probe.swift >/tmp/probe2.log 2>&1) &
+          TRIGGER_PID=$!
+
+          sudo lldb --batch \
+            -o "attach -p $PID" \
+            -o "command script import /tmp/dump_baa.py" \
+            -o "continue" || true
+
+          wait $TRIGGER_PID || true
+
+          if [ -f /tmp/baa-chain.pem ]; then
+            echo "=== Extracted baa-chain.pem ==="
+            wc -c /tmp/baa-chain.pem
+            openssl crl2pkcs7 -nocrl -certfile /tmp/baa-chain.pem | openssl pkcs7 -print_certs -noout -text | grep -E "Subject:|Issuer:|Not Before:|Not After :"
+            cat /tmp/baa-chain.pem
+          else
+            echo "Failed to capture /tmp/baa-chain.pem"
+            cat /tmp/probe2.log || true
+          fi
