@@ -1,6 +1,7 @@
 name: Extract BAA Chain
 
 on:
+  push:
   schedule:
     - cron: "0 * * * *"
   workflow_dispatch:
