@@ -100,14 +100,11 @@ jobs:
               process = target.GetProcess()
               frame = process.GetSelectedThread().GetSelectedFrame()
 
-              fn_key = find_fn(target, "SecKeyCreateRandomKey")
-              fn_ac = find_fn(target, "SecAccessControlCreateWithFlags")
-              fn_rel = find_fn(target, "CFRelease")
               fn_req = find_fn(target, "createAnonymousAttestationRequest")
-              print(f"Resolved: key={hex(fn_key)} ac={hex(fn_ac)} rel={hex(fn_rel)} req={hex(fn_req)}")
+              print(f"Resolved: req={hex(fn_req)}")
 
-              if not fn_key or not fn_req:
-                  print("ERROR: Missing required symbols in devicecheckd")
+              if not fn_req:
+                  print("ERROR: Missing createAnonymousAttestationRequest in devicecheckd")
                   process.Detach()
                   return
 
@@ -115,7 +112,7 @@ jobs:
               app_id_escaped = app_id.replace("\\", "\\\\").replace('"', '\\"')
 
               opts = lldb.SBExpressionOptions()
-              opts.SetLanguage(lldb.eLanguageTypeObjC)
+              opts.SetLanguage(lldb.eLanguageTypeObjC_plus_plus)
               opts.SetStopOthers(False)
               opts.SetTryAllThreads(True)
               opts.SetTimeoutInMicroSeconds(30000000)
@@ -124,35 +121,36 @@ jobs:
               @import Foundation;
               @import Security;
               ({{
-                typedef void *(*SecKeyCreateRandomKeyFn)(void *, void **);
-                typedef void *(*SecAccessControlCreateWithFlagsFn)(void *, void *, unsigned long, void **);
-                typedef void (*CFReleaseFn)(void *);
-                typedef id (*CreateReqFn)(int, int, id, void *, id, id, id *);
+                typedef id (*CreateReqFn)(int, int, id, SecKeyRef, NSData *, NSData *, NSError **);
+                void *reqPtr = (void *){hex(fn_req)};
+                #if __has_feature(ptrauth_calls)
+                reqPtr = __builtin_ptrauth_sign_unauthenticated(reqPtr, 0, 0);
+                #endif
+                CreateReqFn fnCreateReq = (CreateReqFn)reqPtr;
 
-                SecKeyCreateRandomKeyFn fnCreateKey = (SecKeyCreateRandomKeyFn){hex(fn_key)};
-                SecAccessControlCreateWithFlagsFn fnCreateAC = (SecAccessControlCreateWithFlagsFn){hex(fn_ac)};
-                CFReleaseFn fnCFRelease = (CFReleaseFn){hex(fn_rel)};
-                CreateReqFn fnCreateReq = (CreateReqFn){hex(fn_req)};
+                CFErrorRef cfErr = NULL;
+                SecKeyRef key = SecKeyCreateRandomKey((CFDictionaryRef)@{{
+                  (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+                  (id)kSecAttrKeySizeInBits: @256,
+                  (id)kSecAttrTokenID: (id)kSecAttrTokenIDSecureEnclave,
+                  (id)kSecPrivateKeyAttrs: @{{ (id)kSecAttrIsPermanent: @NO }}
+                }}, &cfErr);
 
-                id err = nil;
-                void *key = fnCreateKey((void *)@{{
-                  @"type": @"73",
-                  @"bsiz": @256,
-                  @"tkid": @"com.apple.setoken",
-                  @"private": @{{ @"perm": @NO }}
-                }}, (void **)&err);
-
-                if (!key && fnCreateAC) {{
-                  err = nil;
-                  void *ac = fnCreateAC(0, (void *)@"cku", 0x40000000UL, (void **)&err);
+                if (!key) {{
+                  if (cfErr) {{ CFRelease(cfErr); cfErr = NULL; }}
+                  SecAccessControlRef ac = SecAccessControlCreateWithFlags(
+                    NULL, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly, kSecAccessControlPrivateKeyUsage, &cfErr);
                   if (ac) {{
-                    key = fnCreateKey((void *)@{{
-                      @"type": @"73",
-                      @"bsiz": @256,
-                      @"tkid": @"com.apple.setoken",
-                      @"private": @{{ @"perm": @NO, @"accc": (id)ac }}
-                    }}, (void **)&err);
-                    if (fnCFRelease) fnCFRelease(ac);
+                    key = SecKeyCreateRandomKey((CFDictionaryRef)@{{
+                      (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+                      (id)kSecAttrKeySizeInBits: @256,
+                      (id)kSecAttrTokenID: (id)kSecAttrTokenIDSecureEnclave,
+                      (id)kSecPrivateKeyAttrs: @{{
+                        (id)kSecAttrIsPermanent: @NO,
+                        (id)kSecAttrAccessControl: (id)ac
+                      }}
+                    }}, &cfErr);
+                    CFRelease(ac);
                   }}
                 }}
 
@@ -160,9 +158,9 @@ jobs:
                 if (key) {{
                   NSMutableData *authData = [NSMutableData dataWithLength:164];
                   NSMutableData *clientDataHash = [NSMutableData dataWithLength:32];
-                  id reqErr = nil;
+                  NSError *reqErr = nil;
                   NSDictionary *dict = fnCreateReq(0, 1, @"{app_id_escaped}", key, authData, clientDataHash, &reqErr);
-                  if (fnCFRelease) fnCFRelease(key);
+                  CFRelease(key);
                   if (dict) {{
                     NSDictionary *outDict = @{{
                       @"attUIKtoBIK": [dict objectForKey:@"attUIKtoBIK"] ?: @"",
@@ -173,7 +171,8 @@ jobs:
                     result = [[NSString stringWithFormat:@"ERR_REQ: %@", reqErr] dataUsingEncoding:NSUTF8StringEncoding];
                   }}
                 }} else {{
-                  result = [[NSString stringWithFormat:@"ERR_KEY: %@", err] dataUsingEncoding:NSUTF8StringEncoding];
+                  result = [[NSString stringWithFormat:@"ERR_KEY: %@", (id)cfErr] dataUsingEncoding:NSUTF8StringEncoding];
+                  if (cfErr) CFRelease(cfErr);
                 }}
                 (void *)result;
               }})
